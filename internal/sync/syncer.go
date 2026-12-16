@@ -24,6 +24,7 @@ import (
 
 	"github.com/kcp-dev/api-syncagent/internal/mutation"
 	"github.com/kcp-dev/api-syncagent/internal/projection"
+	"github.com/kcp-dev/api-syncagent/internal/sync/relindex"
 	"github.com/kcp-dev/api-syncagent/internal/sync/templating"
 	syncagentv1alpha1 "github.com/kcp-dev/api-syncagent/sdk/apis/syncagent/v1alpha1"
 
@@ -63,6 +64,10 @@ type ResourceSyncer struct {
 
 	useServerSideApply bool
 
+	// relationIndex, if set, is filled with the relations of all related resources that use the
+	// byRelationship watch, so that changes on related objects can be mapped to primary objects.
+	relationIndex *relindex.Index
+
 	// newObjectStateStore is used for testing purposes
 	newObjectStateStore newObjectStateStoreFunc
 }
@@ -84,6 +89,14 @@ func WithLiveReaders(local, remote ctrlruntimeclient.Reader) ResourceSyncerOptio
 	return func(r *ResourceSyncer) {
 		r.localAPIReader = local
 		r.remoteAPIReader = remote
+	}
+}
+
+// WithRelationIndex configures the index in which the syncer records which related objects belong
+// to the primary object, for all related resources that are watched byRelationship.
+func WithRelationIndex(index *relindex.Index) ResourceSyncerOption {
+	return func(r *ResourceSyncer) {
+		r.relationIndex = index
 	}
 }
 

@@ -22,8 +22,11 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/kcp-dev/api-syncagent/internal/sync/relindex"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
@@ -132,5 +135,49 @@ func (h *bySelectorEventHandler) enqueue(ctx context.Context, _ *unstructured.Un
 				},
 			},
 		})
+	}
+}
+
+// byRelationshipEventHandler enqueues exactly those primary objects that, according to the
+// relation index, refer to the changed related object. The index is filled during reconciliation
+// of the primary objects, so no metadata on the related objects is required.
+type byRelationshipEventHandler struct {
+	index *relindex.Index
+	scope relindex.Scope
+}
+
+func newByRelationshipEventHandler(index *relindex.Index, scope relindex.Scope) *byRelationshipEventHandler {
+	return &byRelationshipEventHandler{
+		index: index,
+		scope: scope,
+	}
+}
+
+func (h *byRelationshipEventHandler) Create(_ context.Context, evt event.TypedCreateEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) {
+	h.enqueue(evt.Object, q)
+}
+
+func (h *byRelationshipEventHandler) Update(_ context.Context, evt event.TypedUpdateEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) {
+	// Labels can change in a way that makes an object match or stop matching a selector; both the
+	// previous and the new owners need to know.
+	h.enqueue(evt.ObjectOld, q)
+	h.enqueue(evt.ObjectNew, q)
+}
+
+func (h *byRelationshipEventHandler) Delete(_ context.Context, evt event.TypedDeleteEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) {
+	h.enqueue(evt.Object, q)
+}
+
+func (h *byRelationshipEventHandler) Generic(_ context.Context, evt event.TypedGenericEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) {
+	h.enqueue(evt.Object, q)
+}
+
+func (h *byRelationshipEventHandler) enqueue(obj *unstructured.Unstructured, q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) {
+	if obj == nil {
+		return
+	}
+
+	for _, req := range h.index.Lookup(h.scope, obj.GetNamespace(), obj.GetName(), labels.Set(obj.GetLabels())) {
+		q.Add(req)
 	}
 }

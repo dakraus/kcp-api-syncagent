@@ -271,15 +271,14 @@ spec:
         template:
           template: my-widget
       watch:
-        bySelector:
-          matchLabels:
-            app: my-app
+        byRelationship: {}
 ```
 
 Both representations must expose the status subresource. A `watch` is required unless both the
 resource origin and the status origin are `kcp`. The agent watches the resource origin and, when
 different, the status origin so updates on either side trigger synchronization. Configure the watch
-to identify the primary object on each watched side, using owner references or a label selector.
+to identify the primary object on each watched side, see [Watching Related
+Objects](#watching-related-objects).
 
 ## Object Selection
 
@@ -288,9 +287,9 @@ consider belonging to the primary object. The idea here is that you always tell 
 starting from the primary object (like if the primary object had a `secretName` field).
 
 In the synchronization loop, the syncagent starts with the primary object and finds its related
-objects. A related resource can also configure a `watch` to map changes back to the primary object,
-using owner references (`byOwner`) or a label selector (`bySelector`). Without a watch, changes to
-related objects are picked up when the primary object is reconciled for another reason.
+objects. A related resource can also configure a `watch` to map changes back to the primary object
+(see [Watching Related Objects](#watching-related-objects)). Without a watch, changes to related
+objects are picked up when the primary object is reconciled for another reason.
 
 ### References
 
@@ -600,6 +599,49 @@ individually. For each namespace it will again follow the configured source, may
 template or reference. If again a label selector is used, it will be applied in each namespace and
 the configured rewrite rule will be evaluated once per found object. In this case, `.Value` is the
 name of found object.
+
+## Watching Related Objects
+
+The `watch` block of a related resource tells the agent to watch the related objects and to
+reconcile their primary object whenever one of them changes. The origin side is always watched; if
+status is synchronized from the opposite side (see `syncStatusOrigin`), that side is watched, too.
+
+Exactly one of the following modes must be configured:
+
+- `byOwner: {}` inspects the owner references of the changed object and reconciles the primary
+  object it is owned by. This is only useful if the related objects carry an owner reference to the
+  primary object. Note that the agent does not copy owner references to the destination side.
+- `bySelector: {...}` reconciles **all** primary objects that match the given label selector. The
+  selector is applied to the primary objects, not to the related objects, so an empty selector
+  (`bySelector: {}`) reconciles every primary object (in the same kcp workspace, or across all
+  workspaces when the change happened on the service cluster). This is simple, but can cause a
+  lot of unnecessary reconciliations.
+- `byRelationship: {}` reconciles exactly those primary objects that refer to the changed object.
+  While reconciling a primary object, the agent remembers which related objects (by name, or by
+  label selector when `object.selector` is used) belong to it, and maps changes on those objects
+  back to it. This requires no owner references or labels on the related objects and also works for
+  related objects that are only created after their primary object.
+
+```yaml
+spec:
+  related:
+    - identifier: widget
+      origin: kcp
+      group: example.com
+      version: v1
+      resource: widgets
+      object:
+        template:
+          template: "{{ .Object.metadata.name }}-widget"
+      watch:
+        byRelationship: {}
+```
+
+!!! note
+    The relationships used by `byRelationship` are kept in memory and are rebuilt whenever a primary
+    object is reconciled, which happens for all primary objects when the agent starts. If the
+    namespace of a related object is determined by a label selector (`object.namespace.selector`),
+    a matching object in any namespace is mapped back to the primary object.
 
 ## Cleanup
 

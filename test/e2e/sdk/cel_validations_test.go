@@ -200,6 +200,55 @@ func TestValidateRelatedResourceSpec(t *testing.T) {
 			},
 		},
 		{
+			name:  "watch byRelationship is valid",
+			valid: true,
+			spec: syncagentv1alpha1.RelatedResourceSpec{
+				Origin:     syncagentv1alpha1.RelatedResourceOriginService,
+				Resource:   "things",
+				Version:    "v1",
+				SyncStatus: true,
+				Watch: &syncagentv1alpha1.RelatedResourceWatch{
+					ByRelationship: &syncagentv1alpha1.RelatedResourceWatchByRelationship{},
+				},
+			},
+		},
+		{
+			name:  "watch with no mode is invalid",
+			valid: false,
+			spec: syncagentv1alpha1.RelatedResourceSpec{
+				Origin:   syncagentv1alpha1.RelatedResourceOriginService,
+				Resource: "things",
+				Version:  "v1",
+				Watch:    &syncagentv1alpha1.RelatedResourceWatch{},
+			},
+		},
+		{
+			name:  "watch byOwner and byRelationship is invalid",
+			valid: false,
+			spec: syncagentv1alpha1.RelatedResourceSpec{
+				Origin:   syncagentv1alpha1.RelatedResourceOriginService,
+				Resource: "things",
+				Version:  "v1",
+				Watch: &syncagentv1alpha1.RelatedResourceWatch{
+					ByOwner:        &syncagentv1alpha1.RelatedResourceWatchByOwner{},
+					ByRelationship: &syncagentv1alpha1.RelatedResourceWatchByRelationship{},
+				},
+			},
+		},
+		{
+			name:  "watch bySelector and byRelationship is invalid",
+			valid: false,
+			spec: syncagentv1alpha1.RelatedResourceSpec{
+				Origin:   syncagentv1alpha1.RelatedResourceOriginService,
+				Resource: "things",
+				Version:  "v1",
+				Watch: &syncagentv1alpha1.RelatedResourceWatch{
+					BySelector:     &metav1.LabelSelector{},
+					ByRelationship: &syncagentv1alpha1.RelatedResourceWatchByRelationship{},
+				},
+			},
+		},
+		{
 			name:  "syncStatus with origin kcp does not require watch",
 			valid: true,
 			spec: syncagentv1alpha1.RelatedResourceSpec{

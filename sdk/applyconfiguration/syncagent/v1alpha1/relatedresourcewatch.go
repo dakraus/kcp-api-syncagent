@@ -27,8 +27,9 @@ import (
 // RelatedResourceWatchApplyConfiguration represents a declarative configuration of the RelatedResourceWatch type for use
 // with apply.
 type RelatedResourceWatchApplyConfiguration struct {
-	ByOwner    *syncagentv1alpha1.RelatedResourceWatchByOwner `json:"byOwner,omitempty"`
-	BySelector *v1.LabelSelectorApplyConfiguration            `json:"bySelector,omitempty"`
+	ByOwner        *syncagentv1alpha1.RelatedResourceWatchByOwner        `json:"byOwner,omitempty"`
+	BySelector     *v1.LabelSelectorApplyConfiguration                   `json:"bySelector,omitempty"`
+	ByRelationship *syncagentv1alpha1.RelatedResourceWatchByRelationship `json:"byRelationship,omitempty"`
 }
 
 // RelatedResourceWatchApplyConfiguration constructs a declarative configuration of the RelatedResourceWatch type for use with
@@ -50,5 +51,13 @@ func (b *RelatedResourceWatchApplyConfiguration) WithByOwner(value syncagentv1al
 // If called multiple times, the BySelector field is set to the value of the last call.
 func (b *RelatedResourceWatchApplyConfiguration) WithBySelector(value *v1.LabelSelectorApplyConfiguration) *RelatedResourceWatchApplyConfiguration {
 	b.BySelector = value
+	return b
+}
+
+// WithByRelationship sets the ByRelationship field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ByRelationship field is set to the value of the last call.
+func (b *RelatedResourceWatchApplyConfiguration) WithByRelationship(value syncagentv1alpha1.RelatedResourceWatchByRelationship) *RelatedResourceWatchApplyConfiguration {
+	b.ByRelationship = &value
 	return b
 }

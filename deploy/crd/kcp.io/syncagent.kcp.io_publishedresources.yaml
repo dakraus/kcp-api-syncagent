@@ -852,6 +852,14 @@ spec:
                               object. When an OwnerReference with the given Kind is found, the referenced owner
                               is enqueued as the primary object.
                             type: object
+                          byRelationship:
+                            description: |-
+                              ByRelationship configures the watch handler to enqueue exactly those primary objects
+                              whose related resource configuration (object.template, object.reference or
+                              object.selector) resolved to the changed object during their most recent
+                              reconciliation. It requires no metadata (like owner references or labels) on the
+                              related objects themselves.
+                            type: object
                           bySelector:
                             description: |-
                               BySelector configures the watch handler to list primary objects matching the given label
@@ -901,8 +909,8 @@ spec:
                             x-kubernetes-map-type: atomic
                         type: object
                         x-kubernetes-validations:
-                          - message: exactly one of byOwner or bySelector must be set
-                            rule: has(self.byOwner) != has(self.bySelector)
+                          - message: exactly one of byOwner, bySelector or byRelationship must be set
+                            rule: '[has(self.byOwner), has(self.bySelector), has(self.byRelationship)].filter(x, x).size() == 1'
                     required:
                       - identifier
                       - object

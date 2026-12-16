@@ -88,11 +88,17 @@ func (s *ResourceSyncer) processRelatedResource(ctx context.Context, log *zap.Su
 	// normalize the deprecated cleanup bool and the cleanup policy field into a single policy.
 	policy := relRes.EffectiveCleanupPolicy()
 
-	// find the all objects on the origin side that match the given criteria
-	resolvedObjects, err := resolveRelatedResourceObjects(ctx, log, origin, dest, relRes)
+	// find the all objects on the origin side that match the given criteria; if configured,
+	// remember every object this related resource refers to, so that changes to those objects
+	// can later be mapped back to this primary object (see watch.byRelationship)
+	trace := s.newRelationTrace(relRes)
+
+	resolvedObjects, err := resolveRelatedResourceObjectsTraced(ctx, log, origin, dest, relRes, trace)
 	if err != nil {
 		return false, fmt.Errorf("failed to get resolve origin objects: %w", err)
 	}
+
+	s.indexRelations(remote, relRes, trace)
 
 	slices.SortStableFunc(resolvedObjects, func(a, b resolvedObject) int {
 		aKey := ctrlruntimeclient.ObjectKeyFromObject(a.original).String()
@@ -544,6 +550,12 @@ type resolvedObject struct {
 }
 
 func resolveRelatedResourceObjects(ctx context.Context, log *zap.SugaredLogger, relatedOrigin, relatedDest syncSide, relRes syncagentv1alpha1.RelatedResourceSpec) ([]resolvedObject, error) {
+	return resolveRelatedResourceObjectsTraced(ctx, log, relatedOrigin, relatedDest, relRes, nil)
+}
+
+// resolveRelatedResourceObjectsTraced works like resolveRelatedResourceObjects, but additionally
+// records every name and label selector it evaluates in the given trace (which can be nil).
+func resolveRelatedResourceObjectsTraced(ctx context.Context, log *zap.SugaredLogger, relatedOrigin, relatedDest syncSide, relRes syncagentv1alpha1.RelatedResourceSpec, trace *relationTrace) ([]resolvedObject, error) {
 	// resolving the originNamespace first allows us to scope down any .List() calls later
 	originNamespace := relatedOrigin.object.GetNamespace()
 	destNamespace := relatedDest.object.GetNamespace()
@@ -554,6 +566,13 @@ func resolveRelatedResourceObjects(ctx context.Context, log *zap.SugaredLogger, 
 	}
 
 	if nsSpec := relRes.Object.Namespace; nsSpec != nil {
+		// When namespaces are chosen by a label selector, related objects can appear in namespaces
+		// that do not match (or do not exist) yet, so the trace must not be limited to the
+		// currently known namespaces.
+		if nsSpec.Selector != nil {
+			trace.matchAnyNamespace()
+		}
+
 		var err error
 		namespaceMap, err = resolveRelatedResourceOriginNamespaces(ctx, relatedOrigin, relatedDest, origin, *nsSpec)
 		if err != nil {
@@ -577,7 +596,7 @@ func resolveRelatedResourceObjects(ctx context.Context, log *zap.SugaredLogger, 
 	// this related resource configuration. Again, for label selectors this can be multiple,
 	// otherwise at most 1.
 
-	objects, err := resolveRelatedResourceObjectsInNamespaces(ctx, log, relatedOrigin, relatedDest, relRes, relRes.Object.RelatedResourceObjectSpec, namespaceMap)
+	objects, err := resolveRelatedResourceObjectsInNamespaces(ctx, log, relatedOrigin, relatedDest, relRes, relRes.Object.RelatedResourceObjectSpec, namespaceMap, trace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve objects: %w", err)
 	}
@@ -678,16 +697,21 @@ func mapSlices(a, b []string) map[string]string {
 	return mapping
 }
 
-func resolveRelatedResourceObjectsInNamespaces(ctx context.Context, log *zap.SugaredLogger, relatedOrigin, relatedDest syncSide, relRes syncagentv1alpha1.RelatedResourceSpec, spec syncagentv1alpha1.RelatedResourceObjectSpec, namespaceMap map[string]string) ([]resolvedObject, error) {
+func resolveRelatedResourceObjectsInNamespaces(ctx context.Context, log *zap.SugaredLogger, relatedOrigin, relatedDest syncSide, relRes syncagentv1alpha1.RelatedResourceSpec, spec syncagentv1alpha1.RelatedResourceObjectSpec, namespaceMap map[string]string, trace *relationTrace) ([]resolvedObject, error) {
 	result := []resolvedObject{}
 
 	for originNamespace, destNamespace := range namespaceMap {
-		nameMap, err := resolveRelatedResourceObjectsInNamespace(ctx, relatedOrigin, relatedDest, relRes, spec, originNamespace)
+		nameMap, err := resolveRelatedResourceObjectsInNamespace(ctx, relatedOrigin, relatedDest, relRes, spec, originNamespace, trace)
 		if err != nil {
 			return nil, fmt.Errorf("failed to find objects on origin side: %w", err)
 		}
 
 		for originName, destName := range nameMap {
+			// Record the names before checking whether the origin object exists, so that an
+			// object which is created only after the primary object still maps back to it.
+			trace.addOrigin(originNamespace, originName)
+			trace.addDestination(destNamespace, destName)
+
 			originGVR := projection.RelatedResourceGVR(&relRes)
 
 			originGVK, err := relatedOrigin.client.RESTMapper().KindFor(originGVR)
@@ -734,7 +758,7 @@ func resolveRelatedResourceObjectsInNamespaces(ctx context.Context, log *zap.Sug
 	return result, nil
 }
 
-func resolveRelatedResourceObjectsInNamespace(ctx context.Context, relatedOrigin, relatedDest syncSide, relRes syncagentv1alpha1.RelatedResourceSpec, spec syncagentv1alpha1.RelatedResourceObjectSpec, namespace string) (map[string]string, error) {
+func resolveRelatedResourceObjectsInNamespace(ctx context.Context, relatedOrigin, relatedDest syncSide, relRes syncagentv1alpha1.RelatedResourceSpec, spec syncagentv1alpha1.RelatedResourceObjectSpec, namespace string, trace *relationTrace) (map[string]string, error) {
 	switch {
 	case spec.Reference != nil:
 		originNames, err := resolveObjectReference(relatedOrigin.object, *spec.Reference)
@@ -778,6 +802,9 @@ func resolveRelatedResourceObjectsInNamespace(ctx context.Context, relatedOrigin
 		if err != nil {
 			return nil, fmt.Errorf("invalid selector configured: %w", err)
 		}
+
+		// objects that only begin to match the selector later must map back to the primary, too
+		trace.addOriginSelector(namespace, selector)
 
 		opts := &ctrlruntimeclient.ListOptions{
 			LabelSelector: selector,

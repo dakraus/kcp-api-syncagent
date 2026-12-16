@@ -29,6 +29,7 @@ import (
 	"github.com/kcp-dev/api-syncagent/internal/mutation"
 	"github.com/kcp-dev/api-syncagent/internal/projection"
 	"github.com/kcp-dev/api-syncagent/internal/sync"
+	"github.com/kcp-dev/api-syncagent/internal/sync/relindex"
 	syncagentv1alpha1 "github.com/kcp-dev/api-syncagent/sdk/apis/syncagent/v1alpha1"
 
 	"github.com/kcp-dev/logicalcluster/v3"
@@ -74,6 +75,10 @@ type Reconciler struct {
 	stateNamespace        string
 	agentName             string
 	enableServerSideApply bool
+
+	// relationIndex maps related objects to the primary objects they belong to; it is filled
+	// during reconciliation and used by the byRelationship watch handlers.
+	relationIndex *relindex.Index
 }
 
 // Create creates a new controller and importantly does *not* add it to the manager,
@@ -119,6 +124,10 @@ func Create(
 
 	// create the syncer that holds the meat&potatoes of the synchronization logic
 
+	// The relation index lives as long as this controller; it starts empty and is filled
+	// as the primary objects are reconciled (which happens for all of them on startup).
+	relationIndex := relindex.New()
+
 	// setup the reconciler
 	reconciler := &Reconciler{
 		localClient:           localManager.GetClient(),
@@ -131,6 +140,7 @@ func Create(
 		agentName:             agentName,
 		localCRD:              localCRD,
 		enableServerSideApply: enableServerSideApply,
+		relationIndex:         relationIndex,
 	}
 
 	ctrlOptions := mccontroller.Options{
@@ -173,7 +183,7 @@ func Create(
 		return nil, fmt.Errorf("failed to setup local-side watch: %w", err)
 	}
 
-	if err := setupRelatedResourceWatches(c, localManager, pubRes, localDummy, remoteDummy, log); err != nil {
+	if err := setupRelatedResourceWatches(c, localManager, pubRes, localDummy, remoteDummy, relationIndex, log); err != nil {
 		return nil, err
 	}
 
@@ -190,11 +200,23 @@ func setupRelatedResourceWatches(
 	localManager manager.Manager,
 	pubRes *syncagentv1alpha1.PublishedResource,
 	localDummy, remoteDummy *unstructured.Unstructured,
+	relationIndex *relindex.Index,
 	log *zap.SugaredLogger,
 ) error {
-	// Deduplication is per-side to allow the same resource on both sides.
-	watchedKcpGVRs := sets.New[schema.GroupVersionResource]()
-	watchedServiceGVKs := sets.New[schema.GroupVersionKind]()
+	// Deduplication is per-side to allow the same resource on both sides, and per watch mode so
+	// that e.g. a byRelationship watch is not shadowed by a byOwner watch on the same resource.
+	type kcpWatchKey struct {
+		gvr  schema.GroupVersionResource
+		mode string
+	}
+
+	type serviceWatchKey struct {
+		gvk  schema.GroupVersionKind
+		mode string
+	}
+
+	watchedKcpGVRs := sets.New[kcpWatchKey]()
+	watchedServiceGVKs := sets.New[serviceWatchKey]()
 
 	for _, relRes := range pubRes.Spec.Related {
 		if relRes.Watch == nil {
@@ -205,8 +227,9 @@ func setupRelatedResourceWatches(
 			(relRes.SyncStatus && relRes.EffectiveSyncStatusOrigin() == syncagentv1alpha1.RelatedResourceOriginKcp)
 		if watchKcp {
 			kcpGVR := projection.RelatedResourceKcpGVR(&relRes)
-			if !watchedKcpGVRs.Has(kcpGVR) {
-				enqueueForRelated, err := buildKcpRelatedHandler(relRes.Watch, kcpGVR, remoteDummy, log)
+			key := kcpWatchKey{gvr: kcpGVR, mode: watchMode(relRes.Watch)}
+			if !watchedKcpGVRs.Has(key) {
+				enqueueForRelated, err := buildKcpRelatedHandler(relRes.Watch, kcpGVR, remoteDummy, relationIndex, log)
 				if err != nil {
 					return err
 				}
@@ -227,8 +250,8 @@ func setupRelatedResourceWatches(
 					return fmt.Errorf("failed to setup watch for related resource %v on kcp side: %w", kcpGVR, err)
 				}
 
-				watchedKcpGVRs.Insert(kcpGVR)
-				log.Infow("Set up watch for related resource", "gvr", kcpGVR, "side", syncagentv1alpha1.RelatedResourceOriginKcp)
+				watchedKcpGVRs.Insert(key)
+				log.Infow("Set up watch for related resource", "gvr", kcpGVR, "side", syncagentv1alpha1.RelatedResourceOriginKcp, "mode", key.mode)
 			}
 		}
 
@@ -240,11 +263,12 @@ func setupRelatedResourceWatches(
 			if err != nil {
 				return fmt.Errorf("failed to determine Kind for service-side related resource %v: %w", serviceGVR, err)
 			}
-			if !watchedServiceGVKs.Has(gvk) {
+			key := serviceWatchKey{gvk: gvk, mode: watchMode(relRes.Watch)}
+			if !watchedServiceGVKs.Has(key) {
 				relatedDummy := &unstructured.Unstructured{}
 				relatedDummy.SetGroupVersionKind(gvk)
 
-				enqueueForRelated, err := buildServiceRelatedHandler(relRes.Watch, gvk, localDummy, localManager, log)
+				enqueueForRelated, err := buildServiceRelatedHandler(relRes.Watch, serviceGVR, gvk, localDummy, localManager, relationIndex, log)
 				if err != nil {
 					return err
 				}
@@ -252,8 +276,8 @@ func setupRelatedResourceWatches(
 					return fmt.Errorf("failed to setup watch for related resource %v on service side: %w", gvk, err)
 				}
 
-				watchedServiceGVKs.Insert(gvk)
-				log.Infow("Set up watch for related resource", "gvk", gvk, "side", syncagentv1alpha1.RelatedResourceOriginService)
+				watchedServiceGVKs.Insert(key)
+				log.Infow("Set up watch for related resource", "gvk", gvk, "side", syncagentv1alpha1.RelatedResourceOriginService, "mode", key.mode)
 			}
 		}
 	}
@@ -261,11 +285,26 @@ func setupRelatedResourceWatches(
 	return nil
 }
 
+// watchMode returns a short name for the configured watch mode.
+func watchMode(watch *syncagentv1alpha1.RelatedResourceWatch) string {
+	switch {
+	case watch.ByOwner != nil:
+		return "byOwner"
+	case watch.BySelector != nil:
+		return "bySelector"
+	case watch.ByRelationship != nil:
+		return "byRelationship"
+	default:
+		return ""
+	}
+}
+
 // buildKcpRelatedHandler constructs the per-cluster event handler for a kcp-side related resource.
 func buildKcpRelatedHandler(
 	watch *syncagentv1alpha1.RelatedResourceWatch,
 	gvr schema.GroupVersionResource,
 	remoteDummy *unstructured.Unstructured,
+	relationIndex *relindex.Index,
 	log *zap.SugaredLogger,
 ) (mchandler.TypedEventHandlerFunc[*unstructured.Unstructured, mcreconcile.Request], error) {
 	switch {
@@ -291,8 +330,17 @@ func buildKcpRelatedHandler(
 			}
 		}, nil
 
+	case watch.ByRelationship != nil:
+		return func(clusterName multicluster.ClusterName, _ cluster.Cluster) handler.TypedEventHandler[*unstructured.Unstructured, mcreconcile.Request] {
+			return newByRelationshipEventHandler(relationIndex, relindex.Scope{
+				Side:          relindex.SideKcp,
+				GroupResource: gvr.GroupResource(),
+				Cluster:       string(clusterName),
+			})
+		}, nil
+
 	default:
-		return nil, fmt.Errorf("related resource %v on kcp side has Watch set but neither byOwner nor bySelector configured", gvr)
+		return nil, fmt.Errorf("related resource %v on kcp side has Watch set but neither byOwner, bySelector nor byRelationship configured", gvr)
 	}
 }
 
@@ -300,9 +348,11 @@ func buildKcpRelatedHandler(
 // It maps the changed related resource back to the remote (kcp) primary via sync metadata on the local primary.
 func buildServiceRelatedHandler(
 	watch *syncagentv1alpha1.RelatedResourceWatch,
+	gvr schema.GroupVersionResource,
 	gvk schema.GroupVersionKind,
 	localDummy *unstructured.Unstructured,
 	localManager manager.Manager,
+	relationIndex *relindex.Index,
 	log *zap.SugaredLogger,
 ) (handler.TypedEventHandler[*unstructured.Unstructured, mcreconcile.Request], error) {
 	localClient := localManager.GetClient()
@@ -353,8 +403,14 @@ func buildServiceRelatedHandler(
 			return reqs
 		}), nil
 
+	case watch.ByRelationship != nil:
+		return newByRelationshipEventHandler(relationIndex, relindex.Scope{
+			Side:          relindex.SideService,
+			GroupResource: gvr.GroupResource(),
+		}), nil
+
 	default:
-		return nil, fmt.Errorf("related resource %v on service side has Watch set but neither byOwner nor bySelector configured", gvk)
+		return nil, fmt.Errorf("related resource %v on service side has Watch set but neither byOwner, bySelector nor byRelationship configured", gvk)
 	}
 }
 
@@ -376,6 +432,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request mcreconcile.Request)
 
 	// object was not found anymore
 	if remoteObj.GetName() == "" {
+		r.relationIndex.Forget(request)
 		return reconcile.Result{}, nil
 	}
 
@@ -397,6 +454,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request mcreconcile.Request)
 	}
 
 	if !include {
+		r.relationIndex.Forget(request)
 		return reconcile.Result{}, nil
 	}
 
@@ -422,6 +480,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request mcreconcile.Request)
 	// against the API server before deleting all copies of a related resource.
 	syncerOpts := []sync.ResourceSyncerOption{
 		sync.WithLiveReaders(r.localAPIReader, vwAPIReader),
+		sync.WithRelationIndex(r.relationIndex),
 	}
 	if r.enableServerSideApply {
 		syncerOpts = append(syncerOpts, sync.WithServerSideApply())

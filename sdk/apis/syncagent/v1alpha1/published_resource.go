@@ -371,8 +371,8 @@ func (r *RelatedResourceSpec) EffectiveCleanupPolicy() RelatedResourceCleanupPol
 
 // RelatedResourceWatch configures how the watch handler maps a changed related resource
 // back to its owning primary object.
-// Exactly one of ByOwner or BySelector must be set.
-// +kubebuilder:validation:XValidation:rule="has(self.byOwner) != has(self.bySelector)",message="exactly one of byOwner or bySelector must be set"
+// Exactly one of ByOwner, BySelector or ByRelationship must be set.
+// +kubebuilder:validation:XValidation:rule="[has(self.byOwner), has(self.bySelector), has(self.byRelationship)].filter(x, x).size() == 1",message="exactly one of byOwner, bySelector or byRelationship must be set"
 type RelatedResourceWatch struct {
 	// ByOwner configures the watch handler to inspect the OwnerReferences of the changed
 	// object. When an OwnerReference with the given Kind is found, the referenced owner
@@ -385,6 +385,14 @@ type RelatedResourceWatch struct {
 	// are enqueued for reconciliation.
 	// +optional
 	BySelector *metav1.LabelSelector `json:"bySelector,omitempty"`
+
+	// ByRelationship configures the watch handler to enqueue exactly those primary objects
+	// whose related resource configuration (object.template, object.reference or
+	// object.selector) resolved to the changed object during their most recent
+	// reconciliation. It requires no metadata (like owner references or labels) on the
+	// related objects themselves.
+	// +optional
+	ByRelationship *RelatedResourceWatchByRelationship `json:"byRelationship,omitempty"`
 }
 
 // RelatedResourceWatchByOwner configures reverse lookup via OwnerReferences.
@@ -392,6 +400,12 @@ type RelatedResourceWatch struct {
 // is needed: when a related object changes, its OwnerReferences are inspected for a
 // reference whose Kind matches the primary object's Kind.
 type RelatedResourceWatchByOwner struct{}
+
+// RelatedResourceWatchByRelationship configures reverse lookup via the relationship that
+// the agent resolved during reconciliation. The agent remembers, for every primary object,
+// which related objects (by name or by label selector) it belongs to and maps changes on
+// those objects back to the primary object. No further configuration is needed.
+type RelatedResourceWatchByRelationship struct{}
 
 // RelatedResourceProjection describes how the source GVK of a related resource (i.e.
 // the GVK on the related resource's origin side) should be modified when an object
